@@ -28,6 +28,7 @@ import SensorChart from './SensorChart';
 import PredictionAlert from './PredictionAlert';
 import { SensorData, ApiResponse, HistoricalDataPoint } from '../types';
 import { sensorConfig } from '../config/sensorConfig';
+import TwinPanel from './TwinPanel';
 
 // Create a custom theme with white background
 const customTheme = createTheme({
@@ -49,6 +50,17 @@ const customTheme = createTheme({
     },
   },
 });
+
+// helper to map a sensor value (min..max) -> risk score 0..1
+// not using these at all now 
+const toScore = (val: number, min: number, max: number) => {
+  const t = (val - min) / Math.max(1e-6, (max - min));
+  return Math.min(1, Math.max(0, t));
+};
+
+// pick a part to focus when something is "most risky"
+const pickWorst = (scores: Record<string, number>) =>
+  Object.entries(scores).sort((a,b) => b[1]-a[1])[0]?.[0];
 
 const MAX_HISTORY_POINTS = 30; // Increased for smoother visualization
 const UPDATE_INTERVAL = 1000; // 1 second interval
@@ -205,6 +217,63 @@ const Dashboard: React.FC = () => {
     });
   };
 
+  type Severity = 'low' | 'med' | 'high';
+  type PartState = { score: number; severity: Severity };
+
+  // Metric -> GLB mesh name
+  const metricToPart: Record<keyof SensorData, string> = {
+    Hydraulic_Pressure: 'Arm_Base',            
+    Hydraulic_Oil_Temperature: 'Engine_Compartment', 
+    Saw_Blade_RPM: 'Grapple_Head',             
+    Fuel_Consumption: 'Engine_Compartment',    
+    Blade_Sharpness_Level: 'Grapple_Head',     
+  };
+
+  const sevFromColor = (c: 'green' | 'yellow' | 'red'): Severity =>
+    c === 'red' ? 'high' : c === 'yellow' ? 'med' : 'low';
+
+  const worst = (a: Severity, b: Severity): Severity => {
+    const rank = (s: Severity) => (s === 'high' ? 2 : s === 'med' ? 1 : 0);
+    return rank(a) >= rank(b) ? a : b;
+  };
+
+  let statusMap: Record<string, PartState> = {};
+
+  if (data) {
+    // collect parts -> metrics
+    const parts = new Map<string, Array<keyof SensorData>>();
+    (Object.keys(metricToPart) as Array<keyof SensorData>).forEach((metric) => {
+      const part = metricToPart[metric];
+      const list = parts.get(part) ?? [];
+      list.push(metric);
+      parts.set(part, list);
+    });
+
+    // build status per part: worst severity across mapped metrics, and max normalized score
+    parts.forEach((metrics, part) => {
+      let partSev: Severity = 'low';
+      let partScore = 0;
+
+      metrics.forEach((m) => {
+        const cfg = sensorConfig[m];
+        const val = data.sensor_data[0][m] as number;
+        const norm = Math.min(1, Math.max(0, (val - cfg.min) / Math.max(1e-6, cfg.max - cfg.min)));
+        partScore = Math.max(partScore, norm);
+
+        const col = data.color[0][m] as 'green' | 'yellow' | 'red';
+        partSev = worst(partSev, sevFromColor(col));
+      });
+
+      statusMap[part] = { score: partScore, severity: partSev };
+    });
+  }
+
+  const [focusedPart, setFocusedPart] = useState<string | undefined>(undefined);
+  const [flashKey, setFlashKey] = useState(0);
+
+
+
+
   if (error) {
     return (
       <Box
@@ -288,6 +357,17 @@ const Dashboard: React.FC = () => {
           </Box>
 
           <Grid container spacing={3}>
+             {/* 3D Twin */}
+             <Grid item xs={12}>
+              <Paper sx={{ p: 2, height: 500, display: 'flex' }}>
+                <TwinPanel
+                  src="/assets/forest_harvester.glb"
+                  statusMap={statusMap}
+                  focus={focusedPart}
+                  flashKey={flashKey}
+                />
+              </Paper>
+            </Grid>
             {/* Charts Section */}
             <Grid item xs={12} md={9}>
               <Grid container spacing={3}>
@@ -339,6 +419,13 @@ const Dashboard: React.FC = () => {
             {data && Object.entries(sensorConfig).map(([key, config]) => (
               <Grid item xs={12} sm={6} md={4} key={key}>
                 <Paper
+                  onClick={() => {
+                    const part = metricToPart[key as keyof SensorData];
+                    if (part) {
+                      setFocusedPart(part);
+                      setFlashKey(k => k + 1);
+                    }
+                  }}
                   sx={{
                     p: 2,
                     cursor: 'pointer',
